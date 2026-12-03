@@ -2866,9 +2866,10 @@ jobs:
           source = path.read_text()
           start = "    private fun understandAndRoute(raw: String) {"
           end = "    private fun handleClassifiedLocalCommand(raw: String) {"
-          if source.count(start) != 1 or source.count(end) != 1:
-              raise SystemExit("Could not uniquely locate existing online routing block")
-          a, b = source.index(start), source.index(end, source.index(start))
+          a = source.find(start)
+          b = source.find(end, a + len(start)) if a >= 0 else -1
+          if a < 0 or b < 0:
+              raise SystemExit("Could not locate the online routing block boundaries")
           methods = r'''    private fun understandAndRoute(raw: String) {
               statusText = "Planning your request…"
               val historySnapshot = historyItems.toList()
