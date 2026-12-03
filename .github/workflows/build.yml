@@ -3,9 +3,13 @@ name: Build JARVIS APK
 
 on:
   push:
+    branches:
+      - architecture/core-foundation
     paths:
       - 'JARVIS_Xperia1V_Starter.zip'
       - '.github/workflows/build.yml'
+      - 'architecture-core/**'
+      - 'cloudflare-worker/**'
   workflow_dispatch:
 
 permissions:
@@ -46,6 +50,16 @@ jobs:
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Found project: $PROJECT_DIR"
+
+      - name: Compile architecture core into Android app
+        run: |
+          CORE_SOURCE="${GITHUB_WORKSPACE}/architecture-core/src/main/kotlin/com/jps/jarvis/core"
+          APP_CORE="$PROJECT_DIR/app/src/main/java/com/jps/jarvis/core"
+          test -d "$CORE_SOURCE" || { echo "Architecture core source missing"; exit 1; }
+          mkdir -p "$APP_CORE"
+          cp "$CORE_SOURCE"/*.kt "$APP_CORE/"
+          echo "Architecture core Kotlin sources included in Android application compilation:"
+          find "$APP_CORE" -maxdepth 1 -name '*.kt' -printf '%f\\n' | sort
 
       - name: Rewrite JARVIS MainActivity
         run: |
@@ -2688,12 +2702,92 @@ jobs:
                           speak(failure)
                           return@runOnUiThread
                       }
-                      dispatchUnderstoodIntent(raw, result!!)
+                      executeWithArchitectureCore(raw, result!!)
                   }
               }.start()
           }
 
-          private fun dispatchUnderstoodIntent(raw: String, data: JSONObject) {
+          /**
+           * Every cloud-classified request must pass the shared capability registry,
+           * plan validator and execution engine before an app action is dispatched.
+           */
+          private fun executeWithArchitectureCore(raw: String, data: JSONObject) {
+              val registry = com.jps.jarvis.core.CapabilityRegistry.initial()
+              val requestId = java.util.UUID.randomUUID().toString()
+              val intent = data.optString("intent", "clarify").lowercase(Locale.ROOT)
+              val capability = when (intent) {
+                  "weather" -> "weather.current"
+                  "image_generate" -> "image.generate"
+                  "image_edit" -> "image.edit"
+                  "navigation" -> "navigation.route"
+                  else -> "assistant.answer"
+              }
+              val request = com.jps.jarvis.core.AssistantRequest(
+                  requestId = requestId,
+                  sessionId = "jarvis-android",
+                  inputText = raw,
+                  advertisedCapabilities = registry.advertisedAvailableIds(),
+                  microphoneEnabled = false,
+                  locationMode = "user_supplied_only"
+              )
+              val plan = com.jps.jarvis.core.AssistantPlan(
+                  requestId = requestId,
+                  taskId = java.util.UUID.randomUUID().toString(),
+                  summary = "Handle the user's request",
+                  steps = listOf(
+                      com.jps.jarvis.core.PlannedStep(
+                          stepId = "dispatch-1",
+                          capability = capability
+                      )
+                  )
+              )
+              val bindings = registry.all().filter { it.available }.map { descriptor ->
+                  com.jps.jarvis.core.CapabilityExecutorBinding(
+                      descriptor.id,
+                      com.jps.jarvis.core.CapabilityExecutor { _, _, _ ->
+                          dispatchClassifiedIntent(raw, data)
+                          com.jps.jarvis.core.CapabilityExecutionOutput(
+                              values = mapOf("dispatched" to "true")
+                          )
+                      }
+                  )
+              }
+              val engine = com.jps.jarvis.core.PlanExecutionEngine(registry, bindings)
+              val start = com.jps.jarvis.core.TaskStateMachine.transition(
+                  com.jps.jarvis.core.TaskStatus.PLANNED,
+                  com.jps.jarvis.core.TaskStatus.RUNNING
+              )
+              if (start !is com.jps.jarvis.core.TransitionResult.Accepted) {
+                  val message = "I couldn't safely start that task. Please try again."
+                  reply = message
+                  statusText = "Task could not start"
+                  speak(message)
+                  return
+              }
+              val report = engine.execute(request, plan)
+              com.jps.jarvis.core.TaskStateMachine.transition(
+                  com.jps.jarvis.core.TaskStatus.RUNNING,
+                  report.status
+              )
+              when {
+                  report.status == com.jps.jarvis.core.TaskStatus.SUCCEEDED -> Unit
+                  report.results.any { it.status == com.jps.jarvis.core.StepStatus.UNAVAILABLE } ||
+                      report.validationErrors.any { it.startsWith("capability_unavailable:") } -> {
+                      // Keep the existing honest user-facing explanation for capabilities
+                      // that are registered but not yet implemented on this device.
+                      dispatchClassifiedIntent(raw, data)
+                  }
+                  else -> {
+                      android.util.Log.w("JARVIS", "Core rejected task: " + report.validationErrors.joinToString())
+                      val message = "I couldn't safely process that request. Please try rephrasing it."
+                      reply = message
+                      statusText = "Task validation failed"
+                      speak(message)
+                  }
+              }
+          }
+
+          private fun dispatchClassifiedIntent(raw: String, data: JSONObject) {
               val intent = data.optString("intent", "clarify").lowercase(Locale.ROOT)
               val confidence = data.optDouble("confidence", 0.0).coerceIn(0.0, 1.0)
               val entities = data.optJSONObject("entities") ?: JSONObject()
@@ -2760,6 +2854,285 @@ jobs:
           s = s.replace(anchor, methods + anchor, 1)
           path.write_text(s)
           print("Added central intent classification and explicit intent-to-capability dispatch.")
+          PY
+
+      - name: Connect Android to Cloudflare multi-step planner
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          path = Path(os.environ["PROJECT_DIR"]) / "app/src/main/java/com/jps/jarvis/MainActivity.kt"
+          source = path.read_text()
+          start = "private fun understandAndRoute(raw: String) {"
+          end = "private fun handleClassifiedLocalCommand(raw: String) {"
+          a = source.find(start)
+          b = source.find(end, a + len(start)) if a >= 0 else -1
+          if a < 0 or b < 0:
+              raise SystemExit("Could not locate the online routing block boundaries")
+          methods = r'''    private fun understandAndRoute(raw: String) {
+              statusText = "Planning your request…"
+              val historySnapshot = historyItems.toList()
+              Thread {
+                  var response: JSONObject? = null
+                  var failure = "I could not reach the JARVIS planner. Check your connection and try again."
+                  try {
+                      val messages = JarvisConversationContext.buildMessages(historySnapshot, raw)
+                      val payload = JSONObject().put("requestId", java.util.UUID.randomUUID().toString())
+                          .put("input", raw).put("messages", messages)
+                      response = requestJarvisWorker("/plan", payload, 45000)
+                  } catch (e: Exception) {
+                      android.util.Log.e("JARVIS", "Planner request failed", e)
+                      if (e.message?.contains("HTTP 404") == true)
+                          failure = "The planner endpoint is not deployed on the Cloudflare Worker yet."
+                      else if (e.message?.contains("HTTP 401") == true)
+                          failure = "JARVIS could not authenticate with its Worker. Check the client token."
+                  }
+                  runOnUiThread {
+                      if (isFinishing || isDestroyed) return@runOnUiThread
+                      if (response == null) {
+                          reply = failure
+                          statusText = "Planner unavailable"
+                          speak(failure)
+                      } else Thread { executeWithArchitectureCore(raw, response!!, historySnapshot) }.start()
+                  }
+              }.start()
+          }
+
+          private fun requestJarvisWorker(path: String, payload: JSONObject, timeoutMs: Int = 45000): JSONObject {
+              var connection: HttpURLConnection? = null
+              try {
+                  connection = (URL(JarvisConfig.WORKER_URL + path).openConnection() as HttpURLConnection).apply {
+                      requestMethod = "POST"
+                      connectTimeout = 15000
+                      readTimeout = timeoutMs
+                      doOutput = true
+                      setRequestProperty("Authorization", "Bearer " + JarvisConfig.CLIENT_TOKEN)
+                      setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                  }
+                  connection.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                  val code = connection.responseCode
+                  val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                  val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                  if (code !in 200..299) {
+                      val detail = try { JSONObject(body).optString("error", "Request failed") }
+                          catch (_: Exception) { "Request failed" }
+                      throw IllegalStateException("HTTP " + code + ": " + detail)
+                  }
+                  return JSONObject(body)
+              } finally { connection?.disconnect() }
+          }
+
+          private fun executeWithArchitectureCore(raw: String, response: JSONObject, historySnapshot: List<String>) {
+              try {
+                  val p = response.optJSONObject("plan") ?: throw IllegalArgumentException("Missing plan")
+                  val requestId = p.optString("requestId")
+                  val taskId = p.optString("taskId")
+                  if (requestId.isBlank() || taskId.isBlank()) throw IllegalArgumentException("Missing plan identifiers")
+                  if (p.optBoolean("needsUserInput", false)) {
+                      val message = p.optString("clarification").ifBlank { "I need more information to continue." }
+                      runOnUiThread {
+                          if (!isFinishing && !isDestroyed) {
+                              reply = message
+                              statusText = "Waiting for your input"
+                              speak(message)
+                          }
+                      }
+                      return
+                  }
+                  val array = p.optJSONArray("steps") ?: JSONArray()
+                  val steps = ArrayList<com.jps.jarvis.core.PlannedStep>()
+                  for (i in 0 until array.length()) {
+                      val item = array.optJSONObject(i) ?: throw IllegalArgumentException("Invalid plan step")
+                      val obj = item.optJSONObject("input") ?: JSONObject()
+                      val inputs = linkedMapOf<String, String>()
+                      val keys = obj.keys()
+                      while (keys.hasNext()) {
+                          val key = keys.next()
+                          val value = obj.opt(key)
+                          if (value is String || value is Number || value is Boolean) inputs[key] = value.toString()
+                      }
+                      val deps = item.optJSONArray("dependsOn") ?: JSONArray()
+                      steps.add(com.jps.jarvis.core.PlannedStep(
+                          stepId = item.optString("stepId"),
+                          capability = item.optString("capability"),
+                          input = inputs,
+                          dependsOn = (0 until deps.length()).map { deps.getString(it) },
+                          requiresApproval = item.optBoolean("requiresApproval", false)
+                      ))
+                  }
+                  val registry = com.jps.jarvis.core.CapabilityRegistry.initial()
+                  val request = com.jps.jarvis.core.AssistantRequest(
+                      requestId = requestId, sessionId = "jarvis-android", taskId = taskId,
+                      inputText = raw, advertisedCapabilities = registry.advertisedAvailableIds(),
+                      microphoneEnabled = false, locationMode = "user_supplied_only"
+                  )
+                  val plan = com.jps.jarvis.core.AssistantPlan(
+                      requestId = requestId, taskId = taskId,
+                      summary = p.optString("summary", "Complete the requested task"),
+                      steps = steps
+                  )
+                  var bitmap: android.graphics.Bitmap? = null
+                  val adapters = listOf(
+                      com.jps.jarvis.core.CapabilityExecutorBinding("assistant.answer",
+                          com.jps.jarvis.core.CapabilityExecutor { _, _, step ->
+                              val prompt = step.input["prompt"] ?: step.input["question"] ?: raw
+                              val context = step.input.filterKeys { it.startsWith("dependency_") }
+                                  .entries.joinToString("\n") { it.key + ": " + it.value }
+                              val query = if (context.isBlank()) prompt else prompt + "\n\nPrior task results:\n" + context
+                              val msgs = JarvisConversationContext.buildMessages(historySnapshot, query)
+                              val answer = requestJarvisWorker("/chat", JSONObject().put("messages", msgs), 60000)
+                                  .optString("reply").trim()
+                              if (answer.isBlank()) throw IllegalStateException("Empty AI response")
+                              com.jps.jarvis.core.CapabilityExecutionOutput(
+                                  values = mapOf("answer" to answer), evidence = listOf("Cloudflare Workers AI")
+                              )
+                          }),
+                      com.jps.jarvis.core.CapabilityExecutorBinding("weather.current",
+                          com.jps.jarvis.core.CapabilityExecutor { _, _, step ->
+                              val city = step.input["city"] ?: step.input["location"] ?: extractWeatherCity(raw)
+                              if (city.isBlank()) throw IllegalArgumentException("City required")
+                              val value = getPlannerWeather(city, false)
+                              com.jps.jarvis.core.CapabilityExecutionOutput(values = mapOf("weather" to value))
+                          }),
+                      com.jps.jarvis.core.CapabilityExecutorBinding("weather.forecast",
+                          com.jps.jarvis.core.CapabilityExecutor { _, _, step ->
+                              val city = step.input["city"] ?: step.input["location"] ?: extractWeatherCity(raw)
+                              if (city.isBlank()) throw IllegalArgumentException("City required")
+                              val value = getPlannerWeather(city, true)
+                              com.jps.jarvis.core.CapabilityExecutionOutput(values = mapOf("forecast" to value))
+                          }),
+                      com.jps.jarvis.core.CapabilityExecutorBinding("image.generate",
+                          com.jps.jarvis.core.CapabilityExecutor { _, _, step ->
+                              val prompt = step.input["prompt"] ?: step.input["description"] ?: raw
+                              val result = requestJarvisWorker("/image", JSONObject().put("prompt", prompt), 180000)
+                              val encoded = result.optString("image_base64")
+                              if (encoded.isBlank()) throw IllegalStateException("No image data")
+                              val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                              bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                  ?: throw IllegalStateException("Could not decode generated image")
+                              com.jps.jarvis.core.CapabilityExecutionOutput(
+                                  values = mapOf("image_generated" to "true", "prompt" to prompt)
+                              )
+                          })
+                  )
+                  val report = com.jps.jarvis.core.PlanExecutionEngine(registry, adapters).execute(request, plan)
+                  val outputs = report.results.filter { it.status == com.jps.jarvis.core.StepStatus.SUCCEEDED }
+                      .flatMap { it.output.entries }.associate { it.key to it.value }
+                  val failed = report.results.filter { it.status != com.jps.jarvis.core.StepStatus.SUCCEEDED }
+                  val pieces = listOfNotNull(outputs["answer"], outputs["weather"], outputs["forecast"],
+                      if (outputs["image_generated"] == "true") "Here is the image I created." else null)
+                  val message = when (report.status) {
+                      com.jps.jarvis.core.TaskStatus.SUCCEEDED -> pieces.joinToString("\n\n").ifBlank { plan.summary }
+                      com.jps.jarvis.core.TaskStatus.PARTIALLY_SUCCEEDED ->
+                          pieces.plus("Some steps could not be completed: " + failed.joinToString { it.capability }).joinToString("\n\n")
+                      com.jps.jarvis.core.TaskStatus.AWAITING_APPROVAL -> "This task needs your approval before I can continue."
+                      else -> if (failed.any { it.status == com.jps.jarvis.core.StepStatus.UNAVAILABLE })
+                          "The plan includes an action that is not available yet."
+                      else "I couldn't complete the planned task. Please try again."
+                  }
+                  runOnUiThread {
+                      if (isFinishing || isDestroyed) return@runOnUiThread
+                      if (bitmap != null) generatedImage = bitmap
+                      reply = message
+                      statusText = if (report.status == com.jps.jarvis.core.TaskStatus.SUCCEEDED) "Task completed"
+                          else "Task " + report.status.name.lowercase(Locale.ROOT).replace('_', ' ')
+                      speak(message)
+                  }
+                  android.util.Log.i("JARVIS", "Planner task " + report.taskId + ": " + report.status +
+                      "; steps=" + report.results.size)
+              } catch (e: Exception) {
+                  android.util.Log.e("JARVIS", "Plan execution failed", e)
+                  val message = if (e.message?.contains("HTTP 404") == true)
+                      "The JARVIS planner is not deployed on the Worker yet. Deploy the updated Worker to use multi-step tasks."
+                  else "I couldn't safely execute the plan returned by JARVIS. Please try again."
+                  runOnUiThread {
+                      if (!isFinishing && !isDestroyed) {
+                          reply = message
+                          statusText = "Task failed"
+                          speak(message)
+                      }
+                  }
+              }
+          }
+
+          private fun getPlannerWeather(cityInput: String, forecast: Boolean): String {
+              val city = when (cityInput.trim().lowercase(Locale.ROOT)) {
+                  "bangalore" -> "Bengaluru"
+                  "mysore" -> "Mysuru"
+                  else -> cityInput.trim()
+              }
+              var connection: HttpURLConnection? = null
+              try {
+                  val encoded = java.net.URLEncoder.encode(city, "UTF-8")
+                  val geoUrl = "https://geocoding-api.open-meteo.com/v1/search?name=" + encoded +
+                      "&count=10&language=en&format=json"
+                  connection = (URL(geoUrl).openConnection() as HttpURLConnection).apply {
+                      connectTimeout = 10000; readTimeout = 15000
+                  }
+                  if (connection.responseCode !in 200..299) throw IllegalStateException("Geocoding failed")
+                  val geo = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                  val places = geo.optJSONArray("results") ?: throw IllegalArgumentException("City not found")
+                  val candidates = (0 until places.length()).map { places.getJSONObject(it) }
+                  val place = candidates.firstOrNull {
+                      it.optString("country_code").equals("IN", true) &&
+                          (it.optString("admin1").equals("Karnataka", true) ||
+                           city.equals("Bengaluru", true) || city.equals("Mysuru", true))
+                  } ?: candidates.firstOrNull() ?: throw IllegalArgumentException("City not found")
+                  val lat = place.getDouble("latitude")
+                  val lon = place.getDouble("longitude")
+                  val name = place.optString("name", city)
+                  val region = place.optString("admin1", "")
+                  val country = place.optString("country", "")
+                  connection.disconnect(); connection = null
+                  val days = if (forecast) 7 else 1
+                  val weatherUrl = "https://api.open-meteo.com/v1/forecast?latitude=" + lat +
+                      "&longitude=" + lon +
+                      "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m" +
+                      "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+                      "&forecast_days=" + days + "&timezone=auto"
+                  connection = (URL(weatherUrl).openConnection() as HttpURLConnection).apply {
+                      connectTimeout = 10000; readTimeout = 15000
+                  }
+                  if (connection.responseCode !in 200..299) throw IllegalStateException("Weather request failed")
+                  val data = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                  val current = data.getJSONObject("current")
+                  val daily = data.getJSONObject("daily")
+                  val condition = when (current.optInt("weather_code", -1)) {
+                      0 -> "clear"; 1 -> "mostly clear"; 2 -> "partly cloudy"; 3 -> "overcast"
+                      45, 48 -> "foggy"; 51, 53, 55, 56, 57 -> "drizzling"
+                      61, 63, 65, 66, 67 -> "rainy"; 71, 73, 75, 77, 85, 86 -> "snowy"
+                      80, 81, 82 -> "rain showers"; 95, 96, 99 -> "thunderstorms"
+                      else -> "conditions unavailable"
+                  }
+                  fun fmt(v: Double, unit: String) = if (v.isNaN()) "n/a" else
+                      String.format(Locale.getDefault(), "%.0f%s", v, unit)
+                  val summary = "Weather in " + name + ", " + region + ", " + country + ": " + condition +
+                      ", " + fmt(current.optDouble("temperature_2m", Double.NaN), "°C") +
+                      ", feels like " + fmt(current.optDouble("apparent_temperature", Double.NaN), "°C") +
+                      ", humidity " + fmt(current.optDouble("relative_humidity_2m", Double.NaN), "%") +
+                      ", wind " + fmt(current.optDouble("wind_speed_10m", Double.NaN), " km/h") + "."
+                  if (!forecast) {
+                      val rain = daily.optJSONArray("precipitation_probability_max")?.optDouble(0, Double.NaN) ?: Double.NaN
+                      return summary + if (rain.isNaN()) "" else " Rain probability today: " + fmt(rain, "%") + "."
+                  }
+                  val dates = daily.optJSONArray("time") ?: JSONArray()
+                  val highs = daily.optJSONArray("temperature_2m_max") ?: JSONArray()
+                  val lows = daily.optJSONArray("temperature_2m_min") ?: JSONArray()
+                  val rains = daily.optJSONArray("precipitation_probability_max") ?: JSONArray()
+                  val lines = (0 until dates.length()).map { i ->
+                      dates.optString(i) + ": high " + fmt(highs.optDouble(i, Double.NaN), "°C") +
+                          ", low " + fmt(lows.optDouble(i, Double.NaN), "°C") +
+                          ", rain " + fmt(rains.optDouble(i, Double.NaN), "%") + "."
+                  }
+                  return summary + "\n7-day forecast:\n" + lines.joinToString("\n")
+              } finally { connection?.disconnect() }
+          }
+
+          '''
+          source = source[:a] + methods + source[b:]
+          path.write_text(source)
+          print("Android now requests /plan and executes validated supported steps through PlanExecutionEngine.")
           PY
 
       - name: Set up Gradle
