@@ -2893,7 +2893,7 @@ jobs:
                           reply = failure
                           statusText = "Planner unavailable"
                           speak(failure)
-                      } else executeWithArchitectureCore(raw, response!!, historySnapshot)
+                      } else Thread { executeWithArchitectureCore(raw, response!!, historySnapshot) }.start()
                   }
               }.start()
           }
@@ -2930,9 +2930,13 @@ jobs:
                   if (requestId.isBlank() || taskId.isBlank()) throw IllegalArgumentException("Missing plan identifiers")
                   if (p.optBoolean("needsUserInput", false)) {
                       val message = p.optString("clarification").ifBlank { "I need more information to continue." }
-                      reply = message
-                      statusText = "Waiting for your input"
-                      speak(message)
+                      runOnUiThread {
+                          if (!isFinishing && !isDestroyed) {
+                              reply = message
+                              statusText = "Waiting for your input"
+                              speak(message)
+                          }
+                      }
                       return
                   }
                   val array = p.optJSONArray("steps") ?: JSONArray()
@@ -3026,11 +3030,14 @@ jobs:
                           "The plan includes an action that is not available yet."
                       else "I couldn't complete the planned task. Please try again."
                   }
-                  if (bitmap != null) generatedImage = bitmap
-                  reply = message
-                  statusText = if (report.status == com.jps.jarvis.core.TaskStatus.SUCCEEDED) "Task completed"
-                      else "Task " + report.status.name.lowercase(Locale.ROOT).replace('_', ' ')
-                  speak(message)
+                  runOnUiThread {
+                      if (isFinishing || isDestroyed) return@runOnUiThread
+                      if (bitmap != null) generatedImage = bitmap
+                      reply = message
+                      statusText = if (report.status == com.jps.jarvis.core.TaskStatus.SUCCEEDED) "Task completed"
+                          else "Task " + report.status.name.lowercase(Locale.ROOT).replace('_', ' ')
+                      speak(message)
+                  }
                   android.util.Log.i("JARVIS", "Planner task " + report.taskId + ": " + report.status +
                       "; steps=" + report.results.size)
               } catch (e: Exception) {
@@ -3038,9 +3045,13 @@ jobs:
                   val message = if (e.message?.contains("HTTP 404") == true)
                       "The JARVIS planner is not deployed on the Worker yet. Deploy the updated Worker to use multi-step tasks."
                   else "I couldn't safely execute the plan returned by JARVIS. Please try again."
-                  reply = message
-                  statusText = "Task failed"
-                  speak(message)
+                  runOnUiThread {
+                      if (!isFinishing && !isDestroyed) {
+                          reply = message
+                          statusText = "Task failed"
+                          speak(message)
+                      }
+                  }
               }
           }
 
