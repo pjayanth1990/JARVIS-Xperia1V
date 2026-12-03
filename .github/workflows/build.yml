@@ -3130,7 +3130,7 @@ jobs:
           }
 
           '''
-          source = source.substring(0, a) + methods + source.substring(b)
+          source = source[:a] + methods + source[b:]
           path.write_text(source)
           print("Android now requests /plan and executes validated supported steps through PlanExecutionEngine.")
           PY
