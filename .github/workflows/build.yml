@@ -2864,8 +2864,8 @@ jobs:
 
           path = Path(os.environ["PROJECT_DIR"]) / "app/src/main/java/com/jps/jarvis/MainActivity.kt"
           source = path.read_text()
-          start = "    private fun understandAndRoute(raw: String) {"
-          end = "    private fun handleClassifiedLocalCommand(raw: String) {"
+          start = "private fun understandAndRoute(raw: String) {"
+          end = "private fun handleClassifiedLocalCommand(raw: String) {"
           a = source.find(start)
           b = source.find(end, a + len(start)) if a >= 0 else -1
           if a < 0 or b < 0:
